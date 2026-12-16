@@ -358,6 +358,81 @@ def render(findings, units, enabled=True):
     return "\n".join(lines)
 
 
+
+def _jcs_canonical(obj):
+    if isinstance(obj, dict):
+        items = sorted(obj.items(), key=lambda kv: kv[0])
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _jcs_canonical(v) for k, v in items) + "}"
+    if isinstance(obj, list):
+        return "[" + ",".join(_jcs_canonical(x) for x in obj) + "]"
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def to_riskpilot_evidence(findings, units, asset_ref="local/mcp-workspace", commit_sha="0000000", sign_key_hex=None, key_id="local-ed25519-01"):
+    import base64, datetime, hashlib
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    rp_findings = []
+    for f in findings:
+        sev = f["severity"].upper()
+        if sev.lower() in counts:
+            counts[sev.lower()] += 1
+        rp_findings.append({
+            "findingId": f["rule"],
+            "severity": sev,
+            "category": "MCP_SECURITY_" + f["rule"],
+            "filePath": f["source"],
+            "description": "%s (%s): %s" % (f["title"], f["unit"], f["evidence"]),
+            "recommendation": "Review and remediate %s finding in %s." % (f["rule"], f["source"]),
+        })
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload_body = {
+        "schemaVersion": "1.0.0",
+        "scanner": {
+            "name": "MCPSentinelBaran",
+            "version": VERSION,
+            "executionMode": "ci-headless",
+            "executedAt": now_iso,
+        },
+        "target": {
+            "assetRef": asset_ref,
+            "branch": "main",
+            "commitSha": commit_sha,
+            "environment": "pre-production",
+        },
+        "summary": {
+            "status": "FAIL" if (counts["critical"] or counts["high"]) else ("WARN" if findings else "PASS"),
+            "totalChecks": len(units),
+            "passed": max(0, len(units) - len({f["unit"] for f in findings})),
+            "findingsCount": counts,
+        },
+        "controlMappings": [
+            {"framework": "ISO_27001_2022", "controlId": "A.8.9", "relevance": "DIRECT"},
+            {"framework": "ISO_27001_2022", "controlId": "A.8.32", "relevance": "SUPPORTING"},
+        ],
+        "findings": rp_findings,
+    }
+    short_sha = commit_sha[:7]
+    envelope = {
+        "idempotencyKey": "mcpsentinel:evidence:%s:%s:%s" % (asset_ref.split("/")[-1], short_sha, VERSION),
+        "kind": "EVIDENCE",
+        "payload": payload_body,
+        "title": "MCPSentinelBaran %s Scan — %s@%s" % (VERSION, asset_ref, short_sha),
+    }
+    jcs_bytes = _jcs_canonical(envelope).encode("utf-8")
+    digest_hex = hashlib.sha256(jcs_bytes).hexdigest()
+    integrity = {"digestAlgorithm": "SHA-256", "reportDigest": digest_hex}
+    if sign_key_hex:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        sig_b64 = base64.b64encode(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(sign_key_hex)).sign(jcs_bytes)).decode("ascii")
+        integrity.update({"signatureFormat": "ed25519-jcs-v1", "keyId": key_id, "signature": sig_b64})
+    return {
+        "kind": envelope["kind"],
+        "title": envelope["title"],
+        "idempotencyKey": envelope["idempotencyKey"],
+        "payload": {**payload_body, "evidenceIntegrity": integrity},
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="mcpsentinel.py",
@@ -368,6 +443,11 @@ def main(argv=None):
     scan_cmd.add_argument("path", nargs="?", default=".")
     scan_cmd.add_argument("--json", action="store_true", help="machine-readable output")
     scan_cmd.add_argument("--no-color", action="store_true")
+    scan_cmd.add_argument("--riskpilot-evidence", action="store_true", help="output RFC-001 v1.2.2 EVIDENCE JSON")
+    scan_cmd.add_argument("--asset-ref", default="local/mcp-workspace")
+    scan_cmd.add_argument("--commit-sha", default="0000000")
+    scan_cmd.add_argument("--sign-key-hex", default=None)
+    scan_cmd.add_argument("--key-id", default="local-ed25519-01")
     args = parser.parse_args(argv)
 
     if args.command != "scan":
@@ -381,7 +461,9 @@ def main(argv=None):
         return 2
 
     findings = scan(units)
-    if args.json:
+    if args.riskpilot_evidence:
+        print(json.dumps(to_riskpilot_evidence(findings, units, args.asset_ref, args.commit_sha, args.sign_key_hex, args.key_id), ensure_ascii=False, indent=2))
+    elif args.json:
         print(json.dumps({"tool": "mcpsentinel", "version": VERSION,
                           "scanned_units": len(units), "findings": findings},
                          ensure_ascii=False, indent=2))
