@@ -22,7 +22,7 @@ import os
 import re
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.0.2"
 
 SKIP_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv", "env", "dist",
